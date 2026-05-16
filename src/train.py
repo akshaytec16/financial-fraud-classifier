@@ -2,8 +2,8 @@
 train.py — Fine-tune DistilBERT for binary financial fraud classification.
 
 Hardware target: GTX 1650 (4 GB VRAM)
-  - batch_size=8         → safe with max_length=128 on 4 GB
-  - grad_accum_steps=4   → effective batch of 32 without extra VRAM cost
+  - batch_size=16        → safe with max_length=128 fp16; better GPU utilisation than 8
+  - grad_accum_steps=2   → effective batch of 32 without extra VRAM cost
   - Mixed-precision fp16 → halves activation memory via torch.cuda.amp
 
 MLflow logs hyperparameters, per-epoch metrics, and the best model artifact.
@@ -24,6 +24,7 @@ import torch
 from sklearn.metrics import f1_score, roc_auc_score
 from torch.amp import GradScaler, autocast
 from torch.utils.data import DataLoader, Dataset
+from tqdm import tqdm
 from transformers import (
     DistilBertForSequenceClassification,
     DistilBertTokenizerFast,
@@ -37,27 +38,53 @@ from transformers import (
 
 class FraudDataset(Dataset):
     """
-    Tokenizes the entire CSV at construction time so __getitem__ is just a
-    tensor slice.
+    Tokenizes the full split upfront so __getitem__ is a fast tensor slice.
 
-    Memory note: the credit card fraud dataset can be 1 M+ rows. At max_length=128
-    that is ~1.3 GB of tensors per split — fine on 16 GB RAM, but use
-    --sample_frac 0.1 in preprocess.py if you are on a tighter machine.
+    Tokenized tensors are cached to disk (cache_dir) keyed by row count and
+    max_length. On re-runs with the same data the cache is loaded instantly,
+    skipping re-tokenization entirely.
     """
 
-    def __init__(self, df: pd.DataFrame, tokenizer, max_length: int):
-        # Pad every sequence to max_length so batches are rectangular tensors.
-        # Truncate anything longer — transaction text strings are short in practice.
-        encodings = tokenizer(
-            df["text"].tolist(),
-            max_length=max_length,
-            padding="max_length",
-            truncation=True,
-            return_tensors="pt",
-        )
-        self.input_ids      = encodings["input_ids"]       # (N, max_length)
-        self.attention_mask = encodings["attention_mask"]  # (N, max_length)
-        self.labels         = torch.tensor(df["label"].tolist(), dtype=torch.long)
+    def __init__(
+        self,
+        df: pd.DataFrame,
+        tokenizer,
+        max_length: int,
+        cache_dir: Path | None = None,
+    ):
+        cache_file = None
+        if cache_dir is not None:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            cache_file = cache_dir / f"tokens_n{len(df)}_l{max_length}.pt"
+
+        if cache_file is not None and cache_file.exists():
+            print(f"  Loading tokenized cache: {cache_file.name}")
+            data = torch.load(cache_file, weights_only=True)
+            self.input_ids      = data["input_ids"]
+            self.attention_mask = data["attention_mask"]
+            self.labels         = data["labels"]
+        else:
+            print(f"  Tokenizing {len(df):,} rows ...")
+            encodings = tokenizer(
+                df["text"].tolist(),
+                max_length=max_length,
+                padding="max_length",
+                truncation=True,
+                return_tensors="pt",
+            )
+            self.input_ids      = encodings["input_ids"]
+            self.attention_mask = encodings["attention_mask"]
+            self.labels         = torch.tensor(df["label"].tolist(), dtype=torch.long)
+            if cache_file is not None:
+                torch.save(
+                    {
+                        "input_ids":      self.input_ids,
+                        "attention_mask": self.attention_mask,
+                        "labels":         self.labels,
+                    },
+                    cache_file,
+                )
+                print(f"  Cached to {cache_file.name}")
 
     def __len__(self) -> int:
         return len(self.labels)
@@ -91,7 +118,7 @@ def run_validation(
     all_probs:  list[float] = []
 
     with torch.no_grad():
-        for batch in loader:
+        for batch in tqdm(loader, desc="  val", leave=False):
             input_ids      = batch["input_ids"].to(device)
             attention_mask = batch["attention_mask"].to(device)
             labels         = batch["labels"].to(device)
@@ -140,11 +167,22 @@ def train(args: argparse.Namespace) -> None:
     train_df = pd.read_csv(data_dir / "train.csv")
     test_df  = pd.read_csv(data_dir / "test.csv")
 
+    if args.sample_frac < 1.0:
+        train_df = pd.concat(
+            [g.sample(frac=args.sample_frac, random_state=42) for _, g in train_df.groupby("label")]
+        ).reset_index(drop=True)
+        test_df = pd.concat(
+            [g.sample(frac=args.sample_frac, random_state=42) for _, g in test_df.groupby("label")]
+        ).reset_index(drop=True)
+        print(f"Sampled {args.sample_frac*100:.0f}%: train={len(train_df):,}, test={len(test_df):,}")
+
     # ── Tokenizer ────────────────────────────────────────────────────────────
     tokenizer = DistilBertTokenizerFast.from_pretrained(args.model_name)
+    cache_dir = data_dir / ".token_cache"
 
-    train_dataset = FraudDataset(train_df, tokenizer, args.max_length)
-    val_dataset   = FraudDataset(test_df,  tokenizer, args.max_length)
+    print("\nPreparing datasets ...")
+    train_dataset = FraudDataset(train_df, tokenizer, args.max_length, cache_dir=cache_dir)
+    val_dataset   = FraudDataset(test_df,  tokenizer, args.max_length, cache_dir=cache_dir)
 
     # num_workers=0 avoids Windows multiprocessing issues with CUDA tensors.
     # pin_memory=True speeds up CPU→GPU transfers when CUDA is available.
@@ -170,7 +208,7 @@ def train(args: argparse.Namespace) -> None:
     n_legit = int((train_df["label"] == 0).sum())
     n_fraud = int((train_df["label"] == 1).sum())
     fraud_weight = n_legit / n_fraud
-    print(f"\nClass distribution — legitimate: {n_legit}, fraud: {n_fraud}")
+    print(f"\nClass distribution — legitimate: {n_legit:,}, fraud: {n_fraud:,}")
     print(f"Fraud class weight: {fraud_weight:.2f}")
 
     class_weights = torch.tensor([1.0, fraud_weight], dtype=torch.float).to(device)
@@ -243,7 +281,8 @@ def train(args: argparse.Namespace) -> None:
             epoch_loss   = 0.0
             optimizer.zero_grad()
 
-            for step, batch in enumerate(train_loader):
+            pbar = tqdm(train_loader, desc=f"Epoch {epoch + 1:02d}/{args.epochs}", unit="batch")
+            for step, batch in enumerate(pbar):
                 input_ids      = batch["input_ids"].to(device)
                 attention_mask = batch["attention_mask"].to(device)
                 labels         = batch["labels"].to(device)
@@ -266,6 +305,8 @@ def train(args: argparse.Namespace) -> None:
                     scaler.update()
                     scheduler.step()
                     optimizer.zero_grad()
+
+                pbar.set_postfix(loss=f"{loss.item() * args.grad_accum_steps:.4f}")
 
             avg_train_loss = epoch_loss / len(train_loader)
 
@@ -315,13 +356,17 @@ if __name__ == "__main__":
     parser.add_argument("--output_dir",      default="models")
     parser.add_argument("--epochs",          type=int,   default=5)
     parser.add_argument(
-        "--batch_size", type=int, default=8,
-        help="Per-GPU mini-batch size. 8 is safe for 4 GB VRAM with max_length=128.",
+        "--batch_size", type=int, default=16,
+        help="Per-GPU mini-batch size. 16 is safe for 4 GB VRAM with max_length=128 fp16.",
     )
     parser.add_argument(
-        "--grad_accum_steps", type=int, default=4,
+        "--grad_accum_steps", type=int, default=2,
         help="Gradient accumulation steps. Effective batch = batch_size × this value.",
     )
     parser.add_argument("--lr",              type=float, default=2e-5)
-    parser.add_argument("--max_length",      type=int,   default=128)
+    parser.add_argument("--max_length",      type=int,   default=32)
+    parser.add_argument(
+        "--sample_frac", type=float, default=1.0,
+        help="Fraction of each split to use, 0.0–1.0 (default: 1.0 = full dataset).",
+    )
     train(parser.parse_args())

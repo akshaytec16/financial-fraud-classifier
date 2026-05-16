@@ -1,3 +1,4 @@
+
 """
 evaluate.py — Evaluate the trained model on the held-out test set.
 
@@ -22,6 +23,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import torch
+from tqdm import tqdm
 from sklearn.metrics import (
     ConfusionMatrixDisplay,
     accuracy_score,
@@ -82,7 +84,7 @@ def collect_predictions(
 
     model.eval()
     with torch.no_grad():
-        for batch in loader:
+        for batch in tqdm(loader, desc="Inference", unit="batch"):
             input_ids      = batch["input_ids"].to(device)
             attention_mask = batch["attention_mask"].to(device)
 
@@ -180,9 +182,9 @@ def evaluate(args: argparse.Namespace) -> None:
     print(f"  Accuracy         : {accuracy:.4f}")
     print(f"  F1 (macro)       : {f1_macro:.4f}")
     print(f"  F1 (weighted)    : {f1_weighted:.4f}")
-    print(f"  F1 (fraud class) : {f1_fraud:.4f}  ← primary metric")
+    print(f"  F1 (fraud class) : {f1_fraud:.4f}  <- primary metric")
     print(f"  AUC-ROC          : {auc_roc:.4f}")
-    print(f"  False Negative % : {fnr * 100:.1f}%   ← fraud we missed")
+    print(f"  False Negative % : {fnr * 100:.1f}%   <- fraud we missed")
     print("=" * 55)
 
     print("\nClassification Report:")
@@ -203,5 +205,5 @@ if __name__ == "__main__":
         "--batch_size", type=int, default=32,
         help="Batch size for inference (no gradients, so 32 fits easily in 4 GB VRAM).",
     )
-    parser.add_argument("--max_length", type=int, default=128)
+    parser.add_argument("--max_length", type=int, default=32)
     evaluate(parser.parse_args())

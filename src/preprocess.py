@@ -25,26 +25,6 @@ from pathlib import Path
 REQUIRED_COLUMNS = {"merchant", "category", "amt", "city", "is_fraud"}
 
 
-def build_text(row: pd.Series) -> str:
-    """
-    Combine four transaction fields into a sentence DistilBERT can reason over.
-
-    Why strip "fraud_" from merchant names?
-    The Kaggle synthetic dataset prefixes merchant names with "fraud_" when the
-    transaction is fraudulent. Keeping that prefix would let the model trivially
-    memorise the label from the text itself — a data leakage bug that inflates
-    metrics while teaching the model nothing useful.
-    """
-    merchant = str(row["merchant"]).removeprefix("fraud_").strip()
-
-    # "grocery_pos" → "grocery pos" so DistilBERT sees real words, not underscored tokens
-    category = str(row["category"]).replace("_", " ")
-
-    amount = f"{float(row['amt']):.2f}"
-    city   = str(row["city"])
-
-    return f"Transaction at {category} merchant {merchant} for ${amount} in {city}"
-
 
 def load_and_process(path: Path, sample_frac: float = 1.0) -> pd.DataFrame:
     """
@@ -68,16 +48,25 @@ def load_and_process(path: Path, sample_frac: float = 1.0) -> pd.DataFrame:
 
     if sample_frac < 1.0:
         # Stratified sample preserves the fraud/legitimate ratio in the sample
-        df = (
-            df.groupby("is_fraud", group_keys=False)
-            .apply(lambda g: g.sample(frac=sample_frac, random_state=42), include_groups=False)
-            .reset_index(drop=True)
-        )
+        df = pd.concat(
+            [g.sample(frac=sample_frac, random_state=42) for _, g in df.groupby("is_fraud")]
+        ).reset_index(drop=True)
         print(f"  Sampled {len(df):,} rows ({sample_frac * 100:.0f}% stratified)")
 
-    # Build the text string for every row — this is what DistilBERT will read
+    # Build text strings via vectorised pandas ops (avoids a row-wise Python loop).
+    # Strip the "fraud_" merchant prefix to prevent data leakage: the Kaggle
+    # synthetic dataset adds it on fraudulent rows, which would let the model
+    # memorise the label from the text rather than learning real patterns.
     print(f"  Building text strings for {len(df):,} rows ...")
-    texts  = df.apply(build_text, axis=1)
+    merchant = df["merchant"].str.removeprefix("fraud_").str.strip()
+    category = df["category"].str.replace("_", " ", regex=False)
+    amount   = df["amt"].map(lambda x: f"{float(x):.2f}")
+    texts    = (
+        "Transaction at " + category
+        + " merchant " + merchant
+        + " for $" + amount
+        + " in " + df["city"].astype(str)
+    )
     labels = df["is_fraud"].astype(int)
 
     return pd.DataFrame({"text": texts, "label": labels})
